@@ -23,6 +23,11 @@ TERABOX_DOMAINS = [
 TERASHARE_DOMAINS = [
     "terashare.co",
     "terashare.me",
+    "terasharefile.com",
+    "terashare.app",
+    "terashare.net",
+    "terashare.org",
+    "terashare.io",
 ]
 
 _TERABOX_SHARE_PATTERN = re.compile(
@@ -32,7 +37,8 @@ _TERABOX_SHARE_PATTERN = re.compile(
 )
 
 _TERASHARE_SHARE_PATTERN = re.compile(
-    r"https?://(?:[a-z0-9\-]+\.)?terashare\.(?:co|me)/(?:f|s|d)/([A-Za-z0-9_\-]+)",
+    r"https?://(?:[a-z0-9\-]+\.)?(?:terashare(?:file)?)"
+    r"\.(?:co|me|com|app|net|org|io)/(?:f|s|d)/([A-Za-z0-9_\-]+)",
     re.IGNORECASE,
 )
 
