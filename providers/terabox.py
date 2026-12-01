@@ -55,11 +55,15 @@ class TeraBoxProvider(ProviderBase):
     allowed_domains = TERABOX_DOMAINS
 
     def can_handle(self, url: str) -> bool:
-        from utils.validators import is_valid_terabox_url
-        return is_valid_terabox_url(url)
+        from utils.validators import is_valid_terabox_url, detect_provider
+        # Also handle terasharefile.com which redirects to TeraBox
+        return is_valid_terabox_url(url) or detect_provider(url) == "terabox"
 
     async def get_metadata(self, url: str) -> FileMetadata:
         self.validate_url(url)
+
+        # Resolve redirects first (terasharefile.com → 1024tera.com)
+        url = await self._resolve_redirect(url)
 
         # Extract short code from URL
         short_code = self._extract_short_code(url)
@@ -201,10 +205,33 @@ class TeraBoxProvider(ProviderBase):
                 raise ProviderError(f"Download error: {e}")
 
     @staticmethod
+    async def _resolve_redirect(url: str) -> str:
+        """Follow redirects to get the final TeraBox URL."""
+        try:
+            async with httpx.AsyncClient(
+                headers=_HEADERS,
+                follow_redirects=True,
+                timeout=15,
+            ) as client:
+                resp = await client.head(url)
+                final_url = str(resp.url)
+                log.debug(f"Redirect resolved: {url} → {final_url}")
+                return final_url
+        except Exception:
+            return url  # Return original if redirect fails
+
+    @staticmethod
     def _extract_short_code(url: str) -> str | None:
-        """Extract the short code from a TeraBox /s/ URL."""
+        """Extract the short code from a TeraBox /s/ URL or surl= param."""
+        # Standard /s/CODE format
         match = re.search(r"/s/([A-Za-z0-9_\-]+)", url)
-        return match.group(1) if match else None
+        if match:
+            return match.group(1)
+        # surl=CODE format (from sharing/link redirects)
+        match = re.search(r"[?&]surl=([A-Za-z0-9_\-]+)", url)
+        if match:
+            return match.group(1)
+        return None
 
     @staticmethod
     def _mime_from_name(name: str) -> str:

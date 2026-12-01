@@ -1,5 +1,6 @@
 """
 TerraFetch – Provider registry.
+terasharefile.com redirects to TeraBox (1024tera.com) — handled by TeraBoxProvider.
 """
 from providers.terabox import TeraBoxProvider
 from providers.terashare import TeraShareProvider

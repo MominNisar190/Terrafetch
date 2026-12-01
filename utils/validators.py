@@ -18,6 +18,8 @@ TERABOX_DOMAINS = [
     "tibibox.com",
     "dubox.com",
     "box.dubox.com",
+    "terasharefile.com",   # redirects to 1024tera.com (TeraBox)
+    "www.terasharefile.com",
 ]
 
 TERASHARE_DOMAINS = [
@@ -32,7 +34,8 @@ TERASHARE_DOMAINS = [
 
 _TERABOX_SHARE_PATTERN = re.compile(
     r"https?://(?:[a-z0-9\-]+\.)?(?:terabox|1024tera|teraboxapp|nephobox|"
-    r"4funbox|mirrobox|momerybox|tibibox|dubox)\.(?:com|co|me)/s/([A-Za-z0-9_\-]+)",
+    r"4funbox|mirrobox|momerybox|tibibox|dubox|terasharefile)"
+    r"\.(?:com|co|me)/(?:s|sharing/link)\??/?([A-Za-z0-9_\-=&]+)",
     re.IGNORECASE,
 )
 
