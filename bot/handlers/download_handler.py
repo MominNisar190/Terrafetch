@@ -7,7 +7,8 @@ from __future__ import annotations
 import re
 
 from aiogram import Router
-from aiogram.types import Message, MessageEntityType
+from aiogram.types import Message
+from aiogram.enums import MessageEntityType
 
 from services.subscription_service import has_active_subscription, get_active_plans
 from services.upload_service import process_download
