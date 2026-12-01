@@ -13,6 +13,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 import config
 from bot.middlewares.auth_middleware import AuthMiddleware
 from bot.handlers import start_handler, payment_handler, redeem_handler, download_handler
+from bot.handlers import master_key_handler
 from admin import telegram_admin
 from utils.logger import get_logger, setup_logging
 from database.database import init_db
@@ -40,7 +41,8 @@ def build_dispatcher() -> Dispatcher:
     dp.message.middleware(AuthMiddleware())
     dp.callback_query.middleware(AuthMiddleware())
 
-    # Routers – order matters: admin before user so /start routes correctly
+    # Routers – master key first, then admin, then user handlers
+    dp.include_router(master_key_handler.router)
     dp.include_router(telegram_admin.router)
     dp.include_router(start_handler.router)
     dp.include_router(payment_handler.router)
