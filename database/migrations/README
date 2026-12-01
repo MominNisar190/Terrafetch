@@ -1,0 +1,22 @@
+TerraFetch uses SQLAlchemy with auto-create (create_all) on startup for SQLite.
+
+For PostgreSQL production with Alembic migrations:
+
+1. Install Alembic:
+   pip install alembic
+
+2. Initialise:
+   alembic init database/migrations
+
+3. Edit alembic.ini:
+   sqlalchemy.url = postgresql+asyncpg://user:pass@localhost/terrafetch
+
+4. Edit database/migrations/env.py to import Base from database.models
+
+5. Generate migration:
+   alembic revision --autogenerate -m "initial"
+
+6. Apply:
+   alembic upgrade head
+
+For SQLite (default), no migrations are needed — tables are created automatically on first run.
