@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import select, and_
+from sqlalchemy.orm import selectinload
 
 from database.database import get_session, get_setting
 from database.models import Subscription, SubscriptionSource, SubscriptionStatus, Plan
@@ -28,6 +29,7 @@ async def get_active_subscription(telegram_user_id: int) -> Optional[Subscriptio
     async with get_session() as session:
         result = await session.execute(
             select(Subscription)
+            .options(selectinload(Subscription.plan))
             .where(
                 and_(
                     Subscription.telegram_user_id == telegram_user_id,
@@ -138,6 +140,7 @@ async def get_subscription_history(telegram_user_id: int) -> list[Subscription]:
     async with get_session() as session:
         result = await session.execute(
             select(Subscription)
+            .options(selectinload(Subscription.plan))
             .where(Subscription.telegram_user_id == telegram_user_id)
             .order_by(Subscription.created_at.desc())
         )
@@ -211,7 +214,9 @@ async def update_plan(
 
 def format_expiry(sub: Subscription) -> str:
     """Return a human-readable expiry string in IST."""
-    # Display in IST (UTC+5:30)
     ist_offset = timedelta(hours=5, minutes=30)
     expiry_ist = sub.expires_at + ist_offset
+    # If expiry is more than 50 years away — treat as lifetime
+    if sub.expires_at > datetime.now(timezone.utc) + timedelta(days=18250):
+        return "Lifetime ♾️"
     return expiry_ist.strftime("%d %b %Y, %I:%M %p IST")

@@ -538,7 +538,11 @@ async def cb_user_info(callback: CallbackQuery) -> None:
         return
     sub = await get_active_subscription(target_id)
     subs_history = await get_subscription_history(target_id)
-    sub_text = f"✅ Expires: {format_expiry(sub)}" if sub else "❌ No active subscription"
+    if sub:
+        plan_name = sub.plan.name if sub.plan else "Key / Manual Access"
+        sub_text = f"✅ Plan: {plan_name} | Expires: {format_expiry(sub)}"
+    else:
+        sub_text = "❌ No active subscription"
     text = (
         f"<b>👤 User: {u.first_name or 'N/A'}</b>\n\n"
         f"🆔 ID: <code>{u.telegram_id}</code>\n"
@@ -693,7 +697,11 @@ async def cb_admin_view_user_shortcut(callback: CallbackQuery) -> None:
         await callback.message.answer("User not found.")
         return
     sub = await get_active_subscription(target_id)
-    sub_text = f"✅ Expires: {format_expiry(sub)}" if sub else "❌ No active subscription"
+    if sub:
+        plan_name = sub.plan.name if sub.plan else "Key / Manual Access"
+        sub_text = f"✅ Plan: {plan_name} | {format_expiry(sub)}"
+    else:
+        sub_text = "❌ No active subscription"
     text = (
         f"<b>👤 User</b>\n\n"
         f"🆔 ID: <code>{u.telegram_id}</code>\n"
