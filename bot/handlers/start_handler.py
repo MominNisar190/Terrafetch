@@ -31,8 +31,15 @@ async def _send_start(message: Message, user_id: int) -> None:
 
     if has_access:
         sub = await get_active_subscription(user_id)
-        plan_name = sub.plan.name if sub and sub.plan else "Verification Key"
-        expiry_str = format_expiry(sub) if sub else "Unknown"
+        plan_name = "Lifetime Access"
+        expiry_str = "Lifetime"
+        if sub:
+            if sub.plan:
+                plan_name = sub.plan.name
+            try:
+                expiry_str = format_expiry(sub)
+            except Exception:
+                expiry_str = "Lifetime"
         text = (
             f"👋 <b>Welcome back to {config.BOT_NAME}!</b>\n\n"
             f"✅ <b>Subscription Active</b>\n"
@@ -158,8 +165,15 @@ async def cb_back_to_start(callback: CallbackQuery, state: FSMContext) -> None:
     has_access = await has_active_subscription(callback.from_user.id)
     if has_access:
         sub = await get_active_subscription(callback.from_user.id)
-        plan_name = sub.plan.name if sub and sub.plan else "Key Access"
-        expiry_str = format_expiry(sub) if sub else "Unknown"
+        plan_name = "Lifetime Access"
+        expiry_str = "Lifetime"
+        if sub:
+            if sub.plan:
+                plan_name = sub.plan.name
+            try:
+                expiry_str = format_expiry(sub)
+            except Exception:
+                expiry_str = "Lifetime"
         text = (
             f"👋 <b>Welcome back to {config.BOT_NAME}!</b>\n\n"
             f"✅ <b>Subscription Active</b>\n"
@@ -185,8 +199,14 @@ async def cb_my_account(callback: CallbackQuery) -> None:
     username_display = f"@{user.username}" if user and user.username else "No username"
     name_display = user.first_name if user else "Unknown"
     if sub:
-        plan_name = sub.plan.name if sub.plan else "Key Access"
-        expiry_str = format_expiry(sub)
+        plan_name = "Lifetime Access"
+        expiry_str = "Lifetime"
+        if sub.plan:
+            plan_name = sub.plan.name
+        try:
+            expiry_str = format_expiry(sub)
+        except Exception:
+            expiry_str = "Lifetime"
         status_text = f"✅ <b>Active</b>\n📋 Plan: <b>{plan_name}</b>\n⏰ Expires: <b>{expiry_str}</b>"
     else:
         status_text = "❌ <b>No active subscription</b>"

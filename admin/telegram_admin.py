@@ -1321,20 +1321,29 @@ async def cb_user_mode(callback: CallbackQuery) -> None:
     has_access = await has_active_subscription(callback.from_user.id)
     if has_access:
         sub = await get_active_subscription(callback.from_user.id)
-        plan_name = sub.plan.name if sub and sub.plan else "Key Access"
-        expiry_str = format_expiry(sub) if sub else "Unknown"
+        plan_name = "Lifetime Access"
+        expiry_str = "Lifetime"
+        if sub:
+            if sub.plan:
+                plan_name = sub.plan.name
+            try:
+                expiry_str = format_expiry(sub)
+            except Exception:
+                expiry_str = "Lifetime"
         text = (
             f"👋 <b>Welcome back to {config.BOT_NAME}!</b>\n\n"
-            f"✅ Subscription Active\n"
+            f"✅ <b>Subscription Active</b>\n"
             f"📋 Plan: <b>{plan_name}</b>\n"
             f"⏰ Expires: <b>{expiry_str}</b>\n\n"
-            f"<i>(You are viewing user mode. Use /admin to return to admin panel.)</i>"
+            f"Send a TeraBox or TeraShare link to download.\n\n"
+            f"<i>Use /admin to return to admin panel.</i>"
         )
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=active_subscription_keyboard())
     else:
         text = (
             f"👋 <b>Welcome to {config.BOT_NAME}!</b>\n\n"
-            f"<i>(You are viewing user mode. Use /admin to return to admin panel.)</i>"
+            f"Choose a subscription plan to continue.\n\n"
+            f"<i>Use /admin to return to admin panel.</i>"
         )
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=welcome_keyboard(plans))
 
