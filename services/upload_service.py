@@ -289,19 +289,37 @@ async def _ytdlp_download(
         "fragment_retries":    3,
         "merge_output_format": "mp4",
         "max_filesize":        config.TELEGRAM_MAX_UPLOAD_BYTES,
-        # format_sort: prefer higher resolution and mp4 container but do NOT
-        # restrict to them — avoids "requested format is not available" error
         "format_sort":         ["res:1080", "ext:mp4:m4a", "fps"],
         "postprocessors": [{
             "key":            "FFmpegVideoConvertor",
             "preferedformat": "mp4",
         }],
-        # Respect rate limits
         "sleep_interval":      1,
         "max_sleep_interval":  5,
     }
 
-    # Instagram: support INSTAGRAM_COOKIE env var (Netscape cookie string or file path)
+    # ── YouTube cookies ───────────────────────────────────────────────────────
+    # YouTube blocks yt-dlp on cloud IPs without cookies.
+    # Set YOUTUBE_COOKIE in Railway Variables with your Netscape cookie string.
+    if platform == "youtube":
+        yt_cookie = os.getenv("YOUTUBE_COOKIE", "").strip()
+        yt_cookie_file = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+        if yt_cookie_file and os.path.exists(yt_cookie_file):
+            ydl_opts["cookiefile"] = yt_cookie_file
+            log.info("YouTube: using cookies from file (path redacted)")
+        elif yt_cookie:
+            cookie_tmp = str(config.TEMP_DOWNLOAD_DIR / f"yt_cookie_{uuid.uuid4().hex}.txt")
+            try:
+                with open(cookie_tmp, "w") as cf:
+                    cf.write(yt_cookie)
+                ydl_opts["cookiefile"] = cookie_tmp
+                log.info("YouTube: using cookies from YOUTUBE_COOKIE env var (value redacted)")
+            except Exception as ce:
+                log.warning(f"Could not write YouTube cookie file: {ce}")
+        else:
+            log.warning("YouTube: no YOUTUBE_COOKIE set — download may be blocked by YouTube bot-check")
+
+    # ── Instagram cookies ─────────────────────────────────────────────────────
     if platform == "instagram":
         ig_cookie = os.getenv("INSTAGRAM_COOKIE", "").strip()
         ig_cookie_file = os.getenv("INSTAGRAM_COOKIES_FILE", "").strip()
@@ -309,9 +327,7 @@ async def _ytdlp_download(
             ydl_opts["cookiefile"] = ig_cookie_file
             log.info("Instagram: using cookies from file (path redacted)")
         elif ig_cookie:
-            # Write cookie string to a temp file (Netscape format expected)
-            import tempfile
-            cookie_tmp = os.path.join(str(config.TEMP_DOWNLOAD_DIR), f"ig_cookie_{uuid.uuid4().hex}.txt")
+            cookie_tmp = str(config.TEMP_DOWNLOAD_DIR / f"ig_cookie_{uuid.uuid4().hex}.txt")
             try:
                 with open(cookie_tmp, "w") as cf:
                     cf.write(ig_cookie)
@@ -319,8 +335,6 @@ async def _ytdlp_download(
                 log.info("Instagram: using cookies from INSTAGRAM_COOKIE env var (value redacted)")
             except Exception as ce:
                 log.warning(f"Could not write Instagram cookie file: {ce}")
-        # Never attempt browser cookie extraction on a server
-    # end instagram cookie setup
 
     loop = asyncio.get_running_loop()
 
@@ -339,36 +353,61 @@ async def _ytdlp_download(
         return None
     except yt_dlp.utils.DownloadError as e:
         err_str = str(e)
-        # Provide user-friendly messages
-        if "login required" in err_str.lower() or "cookies" in err_str.lower():
-            if platform == "instagram":
+        err_lower = err_str.lower()
+
+        if "sign in" in err_lower or "login required" in err_lower or "cookies" in err_lower or "confirm you" in err_lower:
+            if platform == "youtube":
                 friendly = (
-                    "❌ <b>Instagram requires login for this content.</b>\n\n"
-                    "Public Reels without login restriction will work.\n"
-                    "Private accounts or login-gated content cannot be downloaded."
+                    "❌ <b>YouTube is blocking this download.</b>\n\n"
+                    "YouTube blocks bots from cloud servers.\n\n"
+                    "⚙️ <b>Fix: Add cookies to Railway Variables</b>\n"
+                    "1. Export YouTube cookies from your browser\n"
+                    "   (use yt-dlp's cookie export guide)\n"
+                    "2. Add variable <code>YOUTUBE_COOKIE</code> in Railway\n"
+                    "   with the full Netscape cookie string\n\n"
+                    "Until then, YouTube downloads will not work from Railway."
                 )
             else:
-                friendly = "❌ <b>This content requires a login to download.</b>"
-        elif "not available" in err_str.lower() or "rate" in err_str.lower():
+                friendly = (
+                    "❌ <b>Instagram requires login for this content.</b>\n\n"
+                    "⚙️ <b>Fix: Add cookies to Railway Variables</b>\n"
+                    "1. Export Instagram cookies from your browser\n"
+                    "2. Add variable <code>INSTAGRAM_COOKIE</code> in Railway\n"
+                    "   with the full Netscape cookie string\n\n"
+                    "Public Reels may work once cookies are set.\n"
+                    "Private accounts cannot be downloaded."
+                )
+        elif "not available" in err_lower or "rate" in err_lower:
             friendly = (
-                f"❌ <b>{platform_name} blocked the request.</b>\n\n"
-                f"This can happen due to rate limiting. Please try again in a few minutes."
+                f"❌ <b>{platform_name} is rate-limiting this request.</b>\n\n"
+                f"Please try again in a few minutes."
             )
-        elif "format" in err_str.lower():
+        elif "format" in err_lower:
             friendly = (
-                f"❌ <b>Requested quality not available.</b>\n\n"
+                f"❌ <b>Requested quality not available for this video.</b>\n\n"
                 f"Try <b>Low</b> or <b>Medium</b> quality instead."
             )
-        elif "private" in err_str.lower():
+        elif "private" in err_lower:
             friendly = "❌ <b>This content is private or restricted.</b>"
+        elif "unsupported url" in err_lower:
+            friendly = (
+                f"❌ <b>This {platform_name} link is not supported.</b>\n\n"
+                f"Make sure you send a direct video/reel link, not a profile or search page."
+            )
         else:
             short = err_str.split("]")[-1].strip()[:300] if "]" in err_str else err_str[:300]
             friendly = f"❌ <b>Download failed:</b>\n<code>{short}</code>"
 
         await edit(friendly)
         await update_download(dl_id, status=DownloadStatus.failed, error_message=err_str[:300])
+        # Clean up temp cookie files
+        for key in ("cookiefile",):
+            p = ydl_opts.get(key, "")
+            if p and ("yt_cookie_" in p or "ig_cookie_" in p):
+                delete_file_safe(Path(p))
         return None
     except Exception as e:
+        log.exception(f"yt-dlp unexpected error for {platform} url={url}")
         await edit(f"❌ <b>Unexpected error:</b>\n<code>{str(e)[:200]}</code>")
         await update_download(dl_id, status=DownloadStatus.failed, error_message=str(e)[:200])
         return None

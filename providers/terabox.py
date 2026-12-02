@@ -80,20 +80,21 @@ class TeraBoxProvider(ProviderBase):
         if result:
             return result
 
-        # Fallback: yt-dlp
-        result = await self._try_ytdlp(url)
-        if result:
-            return result
+        # yt-dlp fallback disabled (TeraBox /sharing/link URLs are unsupported by yt-dlp)
 
         cookie_hint = ""
         if not cookie:
             cookie_hint = (
-                "\n\n⚠️ <b>Tip:</b> Add <code>TERABOX_COOKIE</code> (your TeraBox <code>ndus</code> "
-                "cookie value) to Railway Variables for better reliability."
+                "\n\n⚙️ <b>To fix: add TERABOX_COOKIE to Railway Variables</b>\n"
+                "1. Login to terabox.com in your browser\n"
+                "2. F12 → Application → Cookies → www.terabox.com\n"
+                "3. Find <code>ndus</code> → copy its value\n"
+                "4. Railway → Variables → <code>TERABOX_COOKIE</code> = that value\n"
+                "5. Redeploy"
             )
         raise ProviderError(
-            f"Could not resolve this TeraBox link. "
-            f"The link may be expired, private, or regionally restricted.{cookie_hint}"
+            f"Could not download this TeraBox file.\n"
+            f"The link may be expired, private, or geo-blocked from this server.{cookie_hint}"
         )
 
     async def _try_api(self, surl: str, original_url: str, cookie: str) -> FileMetadata | None:
@@ -170,63 +171,13 @@ class TeraBoxProvider(ProviderBase):
         return None
 
     async def _try_ytdlp(self, url: str) -> FileMetadata | None:
-        """Use yt-dlp to extract direct URL — no cookie needed for public links."""
-        try:
-            import yt_dlp  # type: ignore
-            import asyncio
-
-            loop = asyncio.get_event_loop()
-
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "skip_download": True,  # Only extract info
-                "format": "best",
-            }
-
-            def _extract():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    return ydl.extract_info(url, download=False)
-
-            info = await asyncio.wait_for(
-                loop.run_in_executor(None, _extract),
-                timeout=30,
-            )
-            if not info:
-                return None
-
-            # Get direct URL from formats
-            formats = info.get("formats", [])
-            direct_url = None
-            if formats:
-                # Pick best format with direct URL
-                for fmt in reversed(formats):
-                    u = fmt.get("url", "")
-                    if u and u.startswith("http"):
-                        direct_url = u
-                        break
-            if not direct_url:
-                direct_url = info.get("url", "")
-
-            if not direct_url:
-                return None
-
-            file_name  = sanitise_filename(info.get("title") or info.get("filename") or "download")
-            if not Path(file_name).suffix:
-                file_name += ".mp4"
-            file_size  = info.get("filesize") or info.get("filesize_approx") or 0
-
-            log.info(f"TeraBox resolved via yt-dlp: {file_name}")
-            return FileMetadata(
-                file_name=file_name,
-                file_size=int(file_size),
-                download_url=direct_url,
-                mime_type=_mime(file_name),
-                provider="terabox",
-            )
-        except Exception as e:
-            log.debug(f"yt-dlp TeraBox extraction failed: {e}")
-            return None
+        """
+        yt-dlp does NOT reliably support TeraBox /sharing/link URLs.
+        This fallback is intentionally disabled — it always fails with
+        'Unsupported URL' for TeraBox share links and wastes 10+ seconds.
+        """
+        log.debug("yt-dlp TeraBox fallback disabled (unsupported URL format)")
+        return None
 
     async def stream_download(
         self, metadata: FileMetadata, dest_path: str

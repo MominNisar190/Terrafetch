@@ -69,15 +69,14 @@ async def run_polling() -> None:
     )
     dp = build_dispatcher()
 
-    log.info("Starting long-polling…")
-    # Use asyncio.create_task (not deprecated get_event_loop) for background cleanup
-    async def _start_cleanup():
+    # Schedule cleanup as a background task once the loop is running
+    async def _on_startup_with_cleanup(bot: Bot) -> None:
         asyncio.create_task(periodic_cleanup(600))
 
-    dp.startup.register(lambda bot: _start_cleanup())
+    dp.startup.register(_on_startup_with_cleanup)
 
-    # drop_pending_updates=True: discard any updates queued while the bot was offline.
-    # This prevents processing stale callbacks and ensures a clean restart.
+    log.info("Starting long-polling…")
+    # drop_pending_updates: discard stale updates from Railway restarts
     await dp.start_polling(
         bot,
         allowed_updates=dp.resolve_used_update_types(),
