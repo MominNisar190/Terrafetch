@@ -38,19 +38,26 @@ PLATFORM_INFO = {
     "terabox": {
         "name": "TeraBox",
         "emoji": "📦",
-        "hint": "Example: <code>https://terabox.com/s/XXXXXXXX</code>\nor <code>https://terasharefile.com/s/XXXXXXXX</code>",
+        "hint": (
+            "Example: <code>https://terabox.com/s/XXXXXXXX</code>\n"
+            "or <code>https://terasharefile.com/s/XXXXXXXX</code>"
+        ),
+        # terasharefile.com is a TeraBox redirect — keep it here
         "domains": [
             "terabox.com", "1024tera.com", "teraboxapp.com", "nephobox.com",
             "4funbox.co", "mirrobox.com", "momerybox.com", "tibibox.com",
-            "dubox.com", "terasharefile.com", "terabox.app", "1024terabox.com",
-            "www.terabox.app", "www.1024tera.com", "www.terabox.com",
-            "www.teraboxapp.com",
+            "dubox.com", "box.dubox.com", "terasharefile.com",
+            "terabox.app", "1024terabox.com",
         ],
     },
     "terashare": {
         "name": "TeraShare",
         "emoji": "🗂",
-        "hint": "Example: <code>https://terashare.co/f/XXXXXXXX</code>",
+        # terashare.co / terashare.me ONLY — terasharefile.com is NOT TeraShare
+        "hint": (
+            "Example: <code>https://terashare.co/f/XXXXXXXX</code>\n"
+            "or <code>https://terashare.me/s/XXXXXXXX</code>"
+        ),
         "domains": [
             "terashare.co", "terashare.me", "terashare.app",
             "terashare.net", "terashare.org", "terashare.io",
@@ -67,7 +74,7 @@ PLATFORM_INFO = {
         "emoji": "▶️",
         "hint": (
             "Example: <code>https://youtube.com/watch?v=XXXXXXXX</code>\n"
-            "or <code>https://youtu.be/XXXXXXXX</code>"
+            "or short: <code>https://youtu.be/XXXXXXXX</code>"
         ),
         "domains": [
             "youtube.com", "www.youtube.com", "youtu.be",

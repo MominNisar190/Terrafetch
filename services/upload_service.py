@@ -234,16 +234,23 @@ async def _ytdlp_download(
         return None
 
     # ── Quality format mapping ────────────────────────────────────────────────
-    # YouTube: use height-based filtering
-    # Instagram: just best available (no quality choice really)
+    # YouTube: yt-dlp format selection with safe fallback chain.
+    # The "/" separator means: try first option, fall back to next.
+    # We avoid hardcoding ext=mp4 at the outer level because not all videos
+    # have an mp4 rendition — yt-dlp merges with ffmpeg when needed.
     if platform == "youtube":
         quality_formats = {
-            "low":  "worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst[ext=mp4]/worst",
-            "mid":  (
-                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=480]+bestaudio/"
-                "best[height<=480]/best"
+            # Low: smallest available video + audio, merge to mp4
+            "low": (
+                "worstvideo+worstaudio/worst"
             ),
+            # Mid: up to 480p
+            "mid": (
+                "bestvideo[height<=480]+bestaudio/"
+                "best[height<=480]/"
+                "bestvideo[height<=480]/best"
+            ),
+            # High: best available, prefer mp4 container
             "high": (
                 "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
                 "bestvideo+bestaudio/"
@@ -251,9 +258,9 @@ async def _ytdlp_download(
             ),
         }
     else:
-        # Instagram — quality doesn't have distinct levels, just pick best
+        # Instagram — no meaningful quality tiers, just pick size
         quality_formats = {
-            "low":  "worst",
+            "low":  "worst/worstvideo+worstaudio",
             "mid":  "best[height<=480]/best",
             "high": "best",
         }
@@ -282,24 +289,40 @@ async def _ytdlp_download(
         "fragment_retries":    3,
         "merge_output_format": "mp4",
         "max_filesize":        config.TELEGRAM_MAX_UPLOAD_BYTES,
-        # Always try to get the best available if requested format missing
-        "format_sort":         ["res", "ext:mp4:m4a"],
+        # format_sort: prefer higher resolution and mp4 container but do NOT
+        # restrict to them — avoids "requested format is not available" error
+        "format_sort":         ["res:1080", "ext:mp4:m4a", "fps"],
         "postprocessors": [{
             "key":            "FFmpegVideoConvertor",
             "preferedformat": "mp4",
         }],
+        # Respect rate limits
+        "sleep_interval":      1,
+        "max_sleep_interval":  5,
     }
 
-    # Instagram: needs cookies — use a Netscape cookie file if available,
-    # otherwise fall back to basic extraction without login
+    # Instagram: support INSTAGRAM_COOKIE env var (Netscape cookie string or file path)
     if platform == "instagram":
-        ig_cookie_path = os.getenv("INSTAGRAM_COOKIES_FILE", "")
-        if ig_cookie_path and os.path.exists(ig_cookie_path):
-            ydl_opts["cookiefile"] = ig_cookie_path
-        # Don't attempt browser cookie extraction on server
-        ydl_opts.pop("cookiesfrombrowser", None)
+        ig_cookie = os.getenv("INSTAGRAM_COOKIE", "").strip()
+        ig_cookie_file = os.getenv("INSTAGRAM_COOKIES_FILE", "").strip()
+        if ig_cookie_file and os.path.exists(ig_cookie_file):
+            ydl_opts["cookiefile"] = ig_cookie_file
+            log.info("Instagram: using cookies from file (path redacted)")
+        elif ig_cookie:
+            # Write cookie string to a temp file (Netscape format expected)
+            import tempfile
+            cookie_tmp = os.path.join(str(config.TEMP_DOWNLOAD_DIR), f"ig_cookie_{uuid.uuid4().hex}.txt")
+            try:
+                with open(cookie_tmp, "w") as cf:
+                    cf.write(ig_cookie)
+                ydl_opts["cookiefile"] = cookie_tmp
+                log.info("Instagram: using cookies from INSTAGRAM_COOKIE env var (value redacted)")
+            except Exception as ce:
+                log.warning(f"Could not write Instagram cookie file: {ce}")
+        # Never attempt browser cookie extraction on a server
+    # end instagram cookie setup
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _do_download():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -376,6 +399,12 @@ async def _ytdlp_download(
 
     title = (info.get("title") or "video") if info else "video"
     await update_download(dl_id, file_name=f"{title}.mp4", file_size=file_sz)
+
+    # Clean up temp Instagram cookie file (redacts credentials from disk)
+    cookie_tmp_path = ydl_opts.get("cookiefile", "")
+    if cookie_tmp_path and "ig_cookie_" in cookie_tmp_path:
+        delete_file_safe(Path(cookie_tmp_path))
+
     return dest_path
 
 

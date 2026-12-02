@@ -15,6 +15,7 @@ from database.database import get_session
 from database.models import VerificationKey, KeyRedemption, Subscription, SubscriptionSource, SubscriptionStatus
 from utils.security import generate_keys_batch, hash_key
 from utils.logger import get_logger
+from utils.dt import ensure_utc
 
 log = get_logger(__name__)
 
@@ -89,7 +90,9 @@ async def redeem_key(
         if not vk.is_active:
             return False, "❌ This key has been disabled by the administrator."
 
-        if vk.redeem_by and vk.redeem_by < now:
+        # Normalize redeem_by to UTC-aware before comparison (SQLite returns naive)
+        redeem_by_aware = ensure_utc(vk.redeem_by)
+        if redeem_by_aware and redeem_by_aware < now:
             return False, "❌ This key has expired and can no longer be redeemed."
 
         if vk.current_uses >= vk.max_uses:
@@ -116,7 +119,8 @@ async def redeem_key(
         # Stack on top of any existing active subscription
         active_sub = await _get_active_sub_in_session(session, telegram_user_id)
         if active_sub:
-            access_starts = active_sub.expires_at
+            # normalize to UTC-aware (SQLite may return naive)
+            access_starts = ensure_utc(active_sub.expires_at) or now
         else:
             access_starts = now
         access_expires = access_starts + duration

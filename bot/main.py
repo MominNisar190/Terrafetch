@@ -24,6 +24,10 @@ log = get_logger(__name__)
 
 async def on_startup(bot: Bot) -> None:
     log.info(f"TerraFetch v{config.VERSION} starting up…")
+    # Delete any existing webhook and drop stale updates to prevent
+    # TelegramConflictError when redeploying or restarting on Railway.
+    await bot.delete_webhook(drop_pending_updates=True)
+    log.info("Webhook cleared, pending updates dropped.")
     await init_db()
     log.info("Database ready.")
     me = await bot.get_me()
@@ -32,6 +36,7 @@ async def on_startup(bot: Bot) -> None:
 
 async def on_shutdown(bot: Bot) -> None:
     log.info("Bot shutting down…")
+    await bot.session.close()
 
 
 def build_dispatcher() -> Dispatcher:
@@ -65,11 +70,19 @@ async def run_polling() -> None:
     dp = build_dispatcher()
 
     log.info("Starting long-polling…")
-    # Start background cleanup as a concurrent task inside the running loop
-    loop = asyncio.get_event_loop()
-    loop.create_task(periodic_cleanup(600))
+    # Use asyncio.create_task (not deprecated get_event_loop) for background cleanup
+    async def _start_cleanup():
+        asyncio.create_task(periodic_cleanup(600))
 
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    dp.startup.register(lambda bot: _start_cleanup())
+
+    # drop_pending_updates=True: discard any updates queued while the bot was offline.
+    # This prevents processing stale callbacks and ensures a clean restart.
+    await dp.start_polling(
+        bot,
+        allowed_updates=dp.resolve_used_update_types(),
+        drop_pending_updates=True,
+    )
 
 
 async def run_webhook() -> None:
@@ -86,8 +99,7 @@ async def run_webhook() -> None:
     )
     dp = build_dispatcher()
 
-    loop = asyncio.get_event_loop()
-    loop.create_task(periodic_cleanup(600))
+    asyncio.create_task(periodic_cleanup(600))
 
     # Set webhook
     await bot.set_webhook(

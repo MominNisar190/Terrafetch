@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 from database.database import get_session, get_setting
 from database.models import Subscription, SubscriptionSource, SubscriptionStatus, Plan
 from utils.logger import get_logger
+from utils.dt import ensure_utc
 
 log = get_logger(__name__)
 
@@ -60,7 +61,8 @@ async def activate_subscription(
 
     existing = await get_active_subscription(telegram_user_id)
     if existing and renewal_mode == "after_expiry":
-        starts_at = existing.expires_at
+        # ensure_utc: SQLite may return naive datetime
+        starts_at = ensure_utc(existing.expires_at) or now
     else:
         starts_at = now
 
@@ -92,7 +94,8 @@ async def extend_subscription(
     """Add extra_days to the user's current expiry (or from now if no active sub)."""
     existing = await get_active_subscription(telegram_user_id)
     now = datetime.now(timezone.utc)
-    base = existing.expires_at if existing else now
+    # ensure_utc: SQLite may return naive datetime
+    base = ensure_utc(existing.expires_at) if existing else now
     new_expiry = base + timedelta(days=extra_days)
 
     async with get_session() as session:
@@ -112,7 +115,10 @@ async def extend_subscription(
                 status=SubscriptionStatus.active,
             )
             session.add(sub)
-        log.info(f"Admin {admin_id} extended sub for {telegram_user_id} by {extra_days}d → {new_expiry.isoformat()}")
+        log.info(
+            f"Admin {admin_id} extended sub for {telegram_user_id} "
+            f"by {extra_days}d → {new_expiry.isoformat()}"
+        )
         return sub
 
 
@@ -213,10 +219,14 @@ async def update_plan(
 
 
 def format_expiry(sub: Subscription) -> str:
-    """Return a human-readable expiry string in IST."""
+    """Return a human-readable expiry string in IST. Safe for both SQLite (naive) and PostgreSQL (aware) datetimes."""
     ist_offset = timedelta(hours=5, minutes=30)
-    expiry_ist = sub.expires_at + ist_offset
-    # If expiry is more than 50 years away — treat as lifetime
-    if sub.expires_at > datetime.now(timezone.utc) + timedelta(days=18250):
+    # Normalize to UTC-aware before any comparison
+    expires_aware = ensure_utc(sub.expires_at)
+    if expires_aware is None:
+        return "Unknown"
+    # Lifetime check: more than ~50 years from now
+    if expires_aware > datetime.now(timezone.utc) + timedelta(days=18250):
         return "Lifetime ♾️"
+    expiry_ist = expires_aware + ist_offset
     return expiry_ist.strftime("%d %b %Y, %I:%M %p IST")

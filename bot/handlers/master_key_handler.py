@@ -28,6 +28,7 @@ from services.admin_service import is_admin
 from bot.keyboards.user_keyboards import active_subscription_keyboard
 from admin.telegram_admin import send_admin_menu
 from utils.logger import get_logger
+from utils.dt import ensure_utc
 import config
 
 log = get_logger(__name__)
@@ -46,9 +47,10 @@ async def handle_master_key(message: Message, state: FSMContext) -> None:
 
     # ── #0000# → Permanent user access ───────────────────────────────────────
     if key == MASTER_USER_KEY:
-        # Check if already has an active sub
+        # Check if already has an active sub — normalize to UTC-aware for SQLite safety
         existing = await get_active_subscription(user_id)
-        if existing and existing.expires_at > datetime.now(timezone.utc) + timedelta(days=36500):
+        existing_expires = ensure_utc(existing.expires_at) if existing else None
+        if existing_expires and existing_expires > datetime.now(timezone.utc) + timedelta(days=36500):
             await message.answer(
                 "✅ <b>You already have permanent access.</b>",
                 parse_mode="HTML",
