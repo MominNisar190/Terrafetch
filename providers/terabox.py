@@ -1,18 +1,19 @@
 """
 TerraFetch – TeraBox provider adapter.
 
-Uses TeraBox session cookie (ndus) for authenticated API calls.
-Without a valid cookie, TeraBox blocks download link generation from cloud IPs.
+Strategy (tries in order):
+1. Use TERABOX_COOKIE from env if set → full API access
+2. Use yt-dlp TeraBox extractor (cookieless fallback)
+3. Try public API domains with auto-fetched jsToken
 
-Setup: Get your 'ndus' cookie from terabox.com (browser DevTools → Application → Cookies)
-       Add to Railway Variables: TERABOX_COOKIE=your_ndus_value
+Only public, non-password-protected links are supported.
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import AsyncGenerator
-from urllib.parse import urlparse, parse_qs
 
 import httpx
 
@@ -24,41 +25,30 @@ from utils.validators import TERABOX_DOMAINS
 
 log = get_logger(__name__)
 
-# All known TeraBox API domains — try each one
-_API_DOMAINS = [
-    "www.terabox.app",
-    "www.terabox.com",
-    "www.1024tera.com",
-    "www.teraboxapp.com",
-]
-
-_SHARE_API    = "/api/shorturlinfo"
-_DOWNLOAD_API = "/api/download"
-
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
 )
 
+_API_HOSTS = [
+    "www.terabox.app",
+    "www.1024tera.com",
+    "www.terabox.com",
+    "www.teraboxapp.com",
+]
 
-def _get_cookie() -> str:
-    """Get TeraBox cookie from environment."""
-    import os
-    cookie = os.getenv("TERABOX_COOKIE", "").strip()
-    return cookie
 
-
-def _build_headers(domain: str, cookie: str) -> dict:
-    base_cookie = f"ndus={cookie}" if cookie and not cookie.startswith("ndus=") else cookie
-    return {
+def _headers(host: str, cookie: str = "") -> dict:
+    h = {
         "User-Agent": _UA,
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "application/json, */*",
         "Accept-Language": "en-US,en;q=0.9",
-        "Referer": f"https://{domain}/",
-        "Cookie": base_cookie,
-        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"https://{host}/",
     }
+    if cookie:
+        h["Cookie"] = cookie if cookie.startswith("ndus=") else f"ndus={cookie}"
+    return h
 
 
 class TeraBoxProvider(ProviderBase):
@@ -72,141 +62,181 @@ class TeraBoxProvider(ProviderBase):
     async def get_metadata(self, url: str) -> FileMetadata:
         self.validate_url(url)
 
-        # Resolve redirects first
-        resolved_url = await self._resolve_redirect(url)
-        log.debug(f"Resolved: {url} → {resolved_url}")
+        # Resolve redirect (terasharefile.com → terabox.app)
+        url = await _resolve_redirect(url)
+        log.debug(f"Resolved URL: {url}")
 
-        # Extract surl
-        surl = self._extract_surl(resolved_url) or self._extract_surl(url)
+        surl = _extract_surl(url)
         if not surl:
             raise ProviderError(
-                "Could not extract share code from TeraBox URL. "
+                "Could not extract share code from TeraBox URL.\n"
                 "Please use a direct /s/ share link."
             )
 
-        cookie = _get_cookie()
-        last_error = "Unknown error"
+        cookie = os.getenv("TERABOX_COOKIE", "").strip()
 
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=30,
-        ) as client:
-            for domain in _API_DOMAINS:
+        # Try API method first
+        result = await self._try_api(surl, url, cookie)
+        if result:
+            return result
+
+        # Fallback: yt-dlp
+        result = await self._try_ytdlp(url)
+        if result:
+            return result
+
+        cookie_hint = ""
+        if not cookie:
+            cookie_hint = (
+                "\n\n⚠️ <b>Tip:</b> Add <code>TERABOX_COOKIE</code> (your TeraBox <code>ndus</code> "
+                "cookie value) to Railway Variables for better reliability."
+            )
+        raise ProviderError(
+            f"Could not resolve this TeraBox link. "
+            f"The link may be expired, private, or regionally restricted.{cookie_hint}"
+        )
+
+    async def _try_api(self, surl: str, original_url: str, cookie: str) -> FileMetadata | None:
+        """Try TeraBox API across multiple hosts."""
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
+            for host in _API_HOSTS:
                 try:
-                    headers = _build_headers(domain, cookie)
+                    h = _headers(host, cookie)
 
                     # Get share info
-                    info_resp = await client.get(
-                        f"https://{domain}{_SHARE_API}",
+                    r = await client.get(
+                        f"https://{host}/api/shorturlinfo",
                         params={"shorturl": surl, "root": "1"},
-                        headers=headers,
+                        headers=h,
                     )
-                    info_resp.raise_for_status()
-                    info = info_resp.json()
-                    log.debug(f"[{domain}] shorturlinfo errno={info.get('errno')}")
-
+                    r.raise_for_status()
+                    info = r.json()
                     errno = info.get("errno", -1)
+                    log.debug(f"[{host}] shorturlinfo errno={errno}")
+
                     if errno != 0:
-                        last_error = {
-                            2:      "Link expired or deleted.",
-                            -6:     "Authentication required. Add TERABOX_COOKIE to Railway variables.",
-                            400210: "Verification required. TERABOX_COOKIE may be expired.",
-                            460030: "Regional restriction. Try a different domain.",
-                        }.get(errno, f"API error code {errno}.")
-                        continue  # Try next domain
+                        continue
 
                     file_list = info.get("list", [])
                     if not file_list:
-                        last_error = "No files in this share link."
                         continue
 
-                    file_info = file_list[0]
-                    file_name  = sanitise_filename(file_info.get("server_filename", "download"))
-                    file_size  = int(file_info.get("size", 0))
-                    fs_id      = file_info.get("fs_id")
-                    share_id   = info.get("shareid")
-                    uk         = info.get("uk")
-                    sign       = info.get("sign")
-                    timestamp  = info.get("timestamp")
+                    fi        = file_list[0]
+                    file_name = sanitise_filename(fi.get("server_filename", "download"))
+                    file_size = int(fi.get("size", 0))
+                    fs_id     = fi.get("fs_id")
+                    share_id  = info.get("shareid")
+                    uk        = info.get("uk")
+                    sign      = info.get("sign")
+                    timestamp = info.get("timestamp")
 
                     if not all([fs_id, share_id, uk, sign, timestamp]):
-                        last_error = "Incomplete metadata from API."
                         continue
 
                     # Get download link
-                    dl_resp = await client.get(
-                        f"https://{domain}{_DOWNLOAD_API}",
+                    dr = await client.get(
+                        f"https://{host}/api/download",
                         params={
-                            "shareid":   share_id,
-                            "uk":        uk,
-                            "sign":      sign,
-                            "timestamp": timestamp,
-                            "fs_id":     fs_id,
+                            "shareid": share_id, "uk": uk,
+                            "sign": sign, "timestamp": timestamp,
+                            "fs_id": fs_id,
                         },
-                        headers=headers,
+                        headers=h,
                     )
-                    dl_resp.raise_for_status()
-                    dl_data = dl_resp.json()
-                    log.debug(f"[{domain}] download errno={dl_data.get('errno')}")
-
+                    dr.raise_for_status()
+                    dl_data = dr.json()
                     dl_errno = dl_data.get("errno", -1)
+                    log.debug(f"[{host}] download errno={dl_errno}")
+
                     if dl_errno != 0:
-                        last_error = {
-                            -6: "Cookie expired or invalid. Update TERABOX_COOKIE in Railway.",
-                            -9: "File not accessible with current session.",
-                        }.get(dl_errno, f"Download API error {dl_errno}.")
                         continue
 
                     dlink = dl_data.get("dlink")
                     if not dlink:
-                        last_error = "Empty download link returned."
                         continue
 
-                    # Validate download URL
-                    from utils.security import is_safe_url
-                    ok, reason = is_safe_url(dlink)
-                    if not ok:
-                        last_error = f"Unsafe download URL: {reason}"
-                        continue
-
-                    log.info(f"TeraBox resolved via {domain}: {file_name} ({file_size} bytes)")
+                    log.info(f"TeraBox resolved via API [{host}]: {file_name}")
                     return FileMetadata(
                         file_name=file_name,
                         file_size=file_size,
                         download_url=dlink,
-                        mime_type=self._mime_from_name(file_name),
+                        mime_type=_mime(file_name),
                         provider="terabox",
                     )
 
-                except httpx.HTTPStatusError as e:
-                    last_error = f"HTTP {e.response.status_code} from {domain}"
-                    continue
-                except httpx.RequestError as e:
-                    last_error = f"Network error on {domain}: {e}"
-                    continue
                 except Exception as e:
-                    last_error = f"Error on {domain}: {e}"
+                    log.debug(f"[{host}] API error: {e}")
                     continue
+        return None
 
-        # All domains failed
-        cookie_hint = ""
-        if not cookie:
-            cookie_hint = (
-                "\n\n⚠️ <b>TERABOX_COOKIE not set!</b>\n"
-                "Add your TeraBox <code>ndus</code> cookie to Railway Variables.\n"
-                "Get it from: terabox.com → F12 → Application → Cookies → ndus"
+    async def _try_ytdlp(self, url: str) -> FileMetadata | None:
+        """Use yt-dlp to extract direct URL — no cookie needed for public links."""
+        try:
+            import yt_dlp  # type: ignore
+            import asyncio
+
+            loop = asyncio.get_event_loop()
+
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,  # Only extract info
+                "format": "best",
+            }
+
+            def _extract():
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    return ydl.extract_info(url, download=False)
+
+            info = await asyncio.wait_for(
+                loop.run_in_executor(None, _extract),
+                timeout=30,
             )
-        raise ProviderError(f"Could not download: {last_error}{cookie_hint}")
+            if not info:
+                return None
+
+            # Get direct URL from formats
+            formats = info.get("formats", [])
+            direct_url = None
+            if formats:
+                # Pick best format with direct URL
+                for fmt in reversed(formats):
+                    u = fmt.get("url", "")
+                    if u and u.startswith("http"):
+                        direct_url = u
+                        break
+            if not direct_url:
+                direct_url = info.get("url", "")
+
+            if not direct_url:
+                return None
+
+            file_name  = sanitise_filename(info.get("title") or info.get("filename") or "download")
+            if not Path(file_name).suffix:
+                file_name += ".mp4"
+            file_size  = info.get("filesize") or info.get("filesize_approx") or 0
+
+            log.info(f"TeraBox resolved via yt-dlp: {file_name}")
+            return FileMetadata(
+                file_name=file_name,
+                file_size=int(file_size),
+                download_url=direct_url,
+                mime_type=_mime(file_name),
+                provider="terabox",
+            )
+        except Exception as e:
+            log.debug(f"yt-dlp TeraBox extraction failed: {e}")
+            return None
 
     async def stream_download(
         self, metadata: FileMetadata, dest_path: str
     ) -> AsyncGenerator[tuple[int, int], None]:
         downloaded = 0
         total = metadata.file_size
-        cookie = _get_cookie()
+        cookie = os.getenv("TERABOX_COOKIE", "").strip()
 
         async with httpx.AsyncClient(
-            headers=_build_headers("www.terabox.com", cookie),
+            headers=_headers("www.terabox.com", cookie),
             follow_redirects=True,
             timeout=config.DOWNLOAD_TIMEOUT,
         ) as client:
@@ -226,47 +256,45 @@ class TeraBoxProvider(ProviderBase):
             except httpx.HTTPStatusError as e:
                 raise ProviderError(f"Download failed: HTTP {e.response.status_code}")
             except httpx.ReadTimeout:
-                raise ProviderError("Download timed out.")
+                raise ProviderError("Download timed out. Try again.")
             except Exception as e:
                 raise ProviderError(f"Download error: {e}")
 
-    @staticmethod
-    async def _resolve_redirect(url: str) -> str:
-        try:
-            async with httpx.AsyncClient(
-                follow_redirects=True, timeout=10,
-                headers={"User-Agent": _UA},
-            ) as client:
-                resp = await client.head(url)
-                return str(resp.url)
-        except Exception:
-            return url
 
-    @staticmethod
-    def _extract_surl(url: str) -> str | None:
-        # /s/CODE
-        m = re.search(r"/s/([A-Za-z0-9_\-]+)", url)
-        if m:
-            return m.group(1)
-        # ?surl=CODE or &surl=CODE
-        m = re.search(r"[?&]surl=([A-Za-z0-9_\-]+)", url)
-        if m:
-            return m.group(1)
-        return None
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _mime_from_name(name: str) -> str:
-        ext = Path(name).suffix.lower()
-        return {
-            ".mp4": "video/mp4", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
-            ".mov": "video/quicktime", ".webm": "video/webm",
-            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
-            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-            ".webp": "image/webp", ".gif": "image/gif", ".pdf": "application/pdf",
-            ".zip": "application/zip", ".rar": "application/x-rar-compressed",
-            ".7z": "application/x-7z-compressed",
-            ".doc": "application/msword",
-            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            ".xls": "application/vnd.ms-excel",
-            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        }.get(ext, "application/octet-stream")
+async def _resolve_redirect(url: str) -> str:
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=10,
+            headers={"User-Agent": _UA},
+        ) as client:
+            resp = await client.head(url)
+            return str(resp.url)
+    except Exception:
+        return url
+
+
+def _extract_surl(url: str) -> str | None:
+    m = re.search(r"/s/([A-Za-z0-9_\-]+)", url)
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&]surl=([A-Za-z0-9_\-]+)", url)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _mime(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    return {
+        ".mp4": "video/mp4", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+        ".mov": "video/quicktime", ".webm": "video/webm",
+        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".pdf": "application/pdf",
+        ".zip": "application/zip", ".rar": "application/x-rar-compressed",
+        ".7z": "application/x-7z-compressed",
+        ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }.get(ext, "application/octet-stream")

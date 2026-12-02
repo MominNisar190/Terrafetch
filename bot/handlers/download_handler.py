@@ -38,19 +38,23 @@ PLATFORM_INFO = {
     "terabox": {
         "name": "TeraBox",
         "emoji": "📦",
-        "hint": "Example: <code>https://terabox.com/s/XXXXXXXX</code>",
+        "hint": "Example: <code>https://terabox.com/s/XXXXXXXX</code>\nor <code>https://terasharefile.com/s/XXXXXXXX</code>",
         "domains": [
             "terabox.com", "1024tera.com", "teraboxapp.com", "nephobox.com",
             "4funbox.co", "mirrobox.com", "momerybox.com", "tibibox.com",
             "dubox.com", "terasharefile.com", "terabox.app", "1024terabox.com",
-            "www.terabox.app", "www.1024tera.com",
+            "www.terabox.app", "www.1024tera.com", "www.terabox.com",
+            "www.teraboxapp.com",
         ],
     },
     "terashare": {
         "name": "TeraShare",
         "emoji": "🗂",
         "hint": "Example: <code>https://terashare.co/f/XXXXXXXX</code>",
-        "domains": ["terashare.co", "terashare.me", "terashare.app", "terashare.net"],
+        "domains": [
+            "terashare.co", "terashare.me", "terashare.app",
+            "terashare.net", "terashare.org", "terashare.io",
+        ],
     },
     "instagram": {
         "name": "Instagram",
@@ -65,7 +69,10 @@ PLATFORM_INFO = {
             "Example: <code>https://youtube.com/watch?v=XXXXXXXX</code>\n"
             "or <code>https://youtu.be/XXXXXXXX</code>"
         ),
-        "domains": ["youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"],
+        "domains": [
+            "youtube.com", "www.youtube.com", "youtu.be",
+            "m.youtube.com", "music.youtube.com",
+        ],
     },
 }
 

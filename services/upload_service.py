@@ -233,87 +233,149 @@ async def _ytdlp_download(
         await update_download(dl_id, status=DownloadStatus.failed, error_message="yt-dlp not installed")
         return None
 
-    # Quality format mapping
-    quality_formats = {
-        "low":  "worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst[ext=mp4]/worst",
-        "mid":  "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]",
-        "high": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-    }
+    # ── Quality format mapping ────────────────────────────────────────────────
+    # YouTube: use height-based filtering
+    # Instagram: just best available (no quality choice really)
+    if platform == "youtube":
+        quality_formats = {
+            "low":  "worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst[ext=mp4]/worst",
+            "mid":  (
+                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=480]+bestaudio/"
+                "best[height<=480]/best"
+            ),
+            "high": (
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo+bestaudio/"
+                "best[ext=mp4]/best"
+            ),
+        }
+    else:
+        # Instagram — quality doesn't have distinct levels, just pick best
+        quality_formats = {
+            "low":  "worst",
+            "mid":  "best[height<=480]/best",
+            "high": "best",
+        }
+
     fmt = quality_formats.get(quality, quality_formats["high"])
 
-    unique_id = uuid.uuid4().hex
+    unique_id  = uuid.uuid4().hex
     out_tmpl   = str(config.TEMP_DOWNLOAD_DIR / f"{unique_id}.%(ext)s")
 
     platform_name = "YouTube" if platform == "youtube" else "Instagram"
     quality_label = {"low": "Low", "mid": "Medium", "high": "High (Original)"}.get(quality, quality)
 
     await edit(
-        f"⬇️ <b>Downloading {platform_name}…</b>\n"
+        f"⬇️ <b>Downloading from {platform_name}…</b>\n"
         f"Quality: <b>{quality_label}</b>\n\n"
-        f"Please wait…"
+        f"⏳ Please wait…"
     )
 
-    ydl_opts = {
-        "format":           fmt,
-        "outtmpl":          out_tmpl,
-        "quiet":            True,
-        "no_warnings":      True,
-        "max_filesize":     config.TELEGRAM_MAX_UPLOAD_BYTES,
-        "socket_timeout":   30,
-        "retries":          3,
+    ydl_opts: dict = {
+        "format":              fmt,
+        "outtmpl":             out_tmpl,
+        "quiet":               True,
+        "no_warnings":         True,
+        "socket_timeout":      30,
+        "retries":             3,
+        "fragment_retries":    3,
         "merge_output_format": "mp4",
+        "max_filesize":        config.TELEGRAM_MAX_UPLOAD_BYTES,
+        # Always try to get the best available if requested format missing
+        "format_sort":         ["res", "ext:mp4:m4a"],
+        "postprocessors": [{
+            "key":            "FFmpegVideoConvertor",
+            "preferedformat": "mp4",
+        }],
     }
 
-    # Instagram needs cookies sometimes but let's try without first
+    # Instagram: needs cookies — use a Netscape cookie file if available,
+    # otherwise fall back to basic extraction without login
     if platform == "instagram":
-        ydl_opts["cookiesfrombrowser"] = None  # Don't try browser
-        ydl_opts["extractor_args"] = {"instagram": {"skip_download_until_known": True}}
+        ig_cookie_path = os.getenv("INSTAGRAM_COOKIES_FILE", "")
+        if ig_cookie_path and os.path.exists(ig_cookie_path):
+            ydl_opts["cookiefile"] = ig_cookie_path
+        # Don't attempt browser cookie extraction on server
+        ydl_opts.pop("cookiesfrombrowser", None)
 
     loop = asyncio.get_event_loop()
 
     def _do_download():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            return info
+            return ydl.extract_info(url, download=True)
 
     try:
-        info = await loop.run_in_executor(None, _do_download)
+        info = await asyncio.wait_for(
+            loop.run_in_executor(None, _do_download),
+            timeout=config.DOWNLOAD_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        await edit("❌ <b>Download timed out.</b>\nTry a shorter video or lower quality.")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="Timeout")
+        return None
     except yt_dlp.utils.DownloadError as e:
         err_str = str(e)
-        # Clean up yt-dlp verbose errors for user display
-        short_err = err_str.split("]")[-1].strip()[:200] if "]" in err_str else err_str[:200]
-        await edit(f"❌ <b>Download failed:</b>\n<code>{short_err}</code>")
-        await update_download(dl_id, status=DownloadStatus.failed, error_message=short_err)
+        # Provide user-friendly messages
+        if "login required" in err_str.lower() or "cookies" in err_str.lower():
+            if platform == "instagram":
+                friendly = (
+                    "❌ <b>Instagram requires login for this content.</b>\n\n"
+                    "Public Reels without login restriction will work.\n"
+                    "Private accounts or login-gated content cannot be downloaded."
+                )
+            else:
+                friendly = "❌ <b>This content requires a login to download.</b>"
+        elif "not available" in err_str.lower() or "rate" in err_str.lower():
+            friendly = (
+                f"❌ <b>{platform_name} blocked the request.</b>\n\n"
+                f"This can happen due to rate limiting. Please try again in a few minutes."
+            )
+        elif "format" in err_str.lower():
+            friendly = (
+                f"❌ <b>Requested quality not available.</b>\n\n"
+                f"Try <b>Low</b> or <b>Medium</b> quality instead."
+            )
+        elif "private" in err_str.lower():
+            friendly = "❌ <b>This content is private or restricted.</b>"
+        else:
+            short = err_str.split("]")[-1].strip()[:300] if "]" in err_str else err_str[:300]
+            friendly = f"❌ <b>Download failed:</b>\n<code>{short}</code>"
+
+        await edit(friendly)
+        await update_download(dl_id, status=DownloadStatus.failed, error_message=err_str[:300])
         return None
     except Exception as e:
-        await edit(f"❌ <b>Error:</b>\n<code>{str(e)[:200]}</code>")
+        await edit(f"❌ <b>Unexpected error:</b>\n<code>{str(e)[:200]}</code>")
         await update_download(dl_id, status=DownloadStatus.failed, error_message=str(e)[:200])
         return None
 
-    # Find the downloaded file
+    # Find downloaded file
     dest_path = None
-    for f in config.TEMP_DOWNLOAD_DIR.iterdir():
+    for f in sorted(config.TEMP_DOWNLOAD_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
         if f.name.startswith(unique_id) and f.is_file():
             dest_path = f
             break
 
     if not dest_path or not dest_path.exists() or dest_path.stat().st_size == 0:
-        await edit("❌ <b>Download produced no file.</b>")
+        await edit("❌ <b>Download produced no output file.</b>\nTry a different quality.")
         await update_download(dl_id, status=DownloadStatus.failed, error_message="No output file")
         return None
 
-    # Size check for Telegram
-    if dest_path.stat().st_size > config.TELEGRAM_MAX_UPLOAD_BYTES:
+    # Telegram size check
+    file_sz = dest_path.stat().st_size
+    if file_sz > config.TELEGRAM_MAX_UPLOAD_BYTES:
         delete_file_safe(dest_path)
         await edit(
-            f"❌ <b>File exceeds Telegram's 50 MB limit.</b>\n"
+            f"❌ <b>File too large for Telegram (50 MB limit).</b>\n"
+            f"Size: <code>{_format_size(file_sz)}</code>\n\n"
             f"Try <b>Low</b> or <b>Medium</b> quality."
         )
         await update_download(dl_id, status=DownloadStatus.failed, error_message="Exceeds Telegram limit")
         return None
 
-    title = info.get("title", "video") if info else "video"
-    await update_download(dl_id, file_name=f"{title}.mp4", file_size=dest_path.stat().st_size)
+    title = (info.get("title") or "video") if info else "video"
+    await update_download(dl_id, file_name=f"{title}.mp4", file_size=file_sz)
     return dest_path
 
 
