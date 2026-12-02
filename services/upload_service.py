@@ -1,7 +1,8 @@
 """
 TerraFetch – Upload service.
-Downloads a file via a provider adapter and uploads it to Telegram.
-Provides live progress editing.
+Downloads a file via provider adapters and uploads it to Telegram.
+Supports: TeraBox, TeraShare, YouTube, Instagram
+Quality levels: low / mid / high
 """
 from __future__ import annotations
 
@@ -26,16 +27,15 @@ from services.download_service import (
 )
 from database.models import DownloadStatus
 from utils.logger import get_logger
-from utils.validators import detect_provider, normalise_url
+from utils.validators import normalise_url
 
 log = get_logger(__name__)
 
-# Progress update interval (seconds) – avoid Telegram rate limits
 PROGRESS_UPDATE_INTERVAL = 3.0
 
 
 def _format_size(b: int) -> str:
-    if b == 0:
+    if b <= 0:
         return "unknown"
     for unit in ("B", "KB", "MB", "GB"):
         if b < 1024:
@@ -48,190 +48,302 @@ def _format_speed(bps: float) -> str:
     return _format_size(int(bps)) + "/s"
 
 
+# ── Main pipeline ─────────────────────────────────────────────────────────────
+
 async def process_download(
     bot: Bot,
     message: Message,
     url: str,
     telegram_user_id: int,
+    platform: str = "terabox",
+    quality: str = "high",
 ) -> None:
-    """
-    Full pipeline: validate → fetch metadata → download → upload → cleanup.
-    Sends progress updates by editing a status message.
-    """
     url = normalise_url(url)
-    provider_name = detect_provider(url)
-
-    if not provider_name:
-        await message.answer(
-            "❌ Unrecognised link. Please send a valid TeraBox or TeraShare public share link."
-        )
-        return
-
-    provider = get_provider(url)
-    if not provider:
-        await message.answer("❌ No provider available for this link.")
-        return
-
-    # Create DB record
-    dl_record = await create_download_record(telegram_user_id, provider_name, url)
-
-    # Status message (will be edited for progress)
-    status_msg = await message.answer(
-        f"⏳ <b>Processing your link…</b>\nProvider: <code>{provider_name}</code>",
-        parse_mode="HTML",
-    )
+    dl_record = await create_download_record(telegram_user_id, platform, url)
 
     async def edit(text: str) -> None:
         try:
-            await status_msg.edit_text(text, parse_mode="HTML")
+            await message.edit_text(text, parse_mode="HTML")
         except Exception:
             pass
 
     dest_path: Path | None = None
 
     try:
-        # Acquire semaphores
-        user_sem = get_user_semaphore(telegram_user_id)
+        user_sem  = get_user_semaphore(telegram_user_id)
         global_sem = get_global_semaphore()
+
         if user_sem.locked():
-            await edit("⏳ You already have a download in progress. Please wait for it to finish.")
+            await edit("⏳ You already have a download in progress. Please wait.")
             await update_download(dl_record.id, status=DownloadStatus.cancelled)
             return
 
         async with global_sem:
             async with user_sem:
-                await edit("🔍 <b>Resolving file info…</b>")
                 await update_download(dl_record.id, status=DownloadStatus.downloading)
 
-                # Get metadata
-                try:
-                    metadata: FileMetadata = await provider.get_metadata(url)
-                except ProviderError as e:
-                    await edit(f"❌ <b>Could not resolve link:</b>\n{e}")
-                    await update_download(dl_record.id, status=DownloadStatus.failed, error_message=str(e))
-                    return
-
-                # Size checks
-                if metadata.file_size > config.MAX_DOWNLOAD_SIZE:
-                    msg = (
-                        f"❌ <b>File too large.</b>\n"
-                        f"Size: <code>{_format_size(metadata.file_size)}</code>\n"
-                        f"Limit: <code>{_format_size(config.MAX_DOWNLOAD_SIZE)}</code>"
+                # Route to correct handler
+                if platform in ("youtube", "instagram"):
+                    dest_path = await _ytdlp_download(
+                        message, dl_record.id, url, platform, quality, edit
                     )
-                    await edit(msg)
-                    await update_download(dl_record.id, status=DownloadStatus.failed, error_message="File too large")
-                    return
-
-                if metadata.file_size > config.TELEGRAM_MAX_UPLOAD_BYTES:
-                    msg = (
-                        f"❌ <b>File exceeds Telegram's 50 MB upload limit.</b>\n"
-                        f"File size: <code>{_format_size(metadata.file_size)}</code>\n\n"
-                        f"Telegram bots can only send files up to 50 MB without a local Bot API server."
+                else:
+                    dest_path = await _provider_download(
+                        message, dl_record.id, url, platform, quality, edit
                     )
-                    await edit(msg)
-                    await update_download(dl_record.id, status=DownloadStatus.failed, error_message="Exceeds Telegram limit")
-                    return
 
-                if not has_enough_space(metadata.file_size or 100 * 1024 * 1024):
-                    await edit("❌ <b>Insufficient disk space.</b> Please try again later.")
-                    await update_download(dl_record.id, status=DownloadStatus.failed, error_message="No disk space")
-                    return
-
-                await update_download(
-                    dl_record.id,
-                    file_name=metadata.file_name,
-                    file_size=metadata.file_size,
-                )
-
-                # Prepare temp file
-                unique_name = f"{uuid.uuid4().hex}_{metadata.file_name}"
-                dest_path = config.TEMP_DOWNLOAD_DIR / unique_name
-
-                await edit(
-                    f"⬇️ <b>Downloading…</b>\n"
-                    f"📄 <code>{metadata.file_name}</code>\n"
-                    f"📦 Size: <code>{_format_size(metadata.file_size)}</code>\n"
-                    f"Progress: <code>0%</code>"
-                )
-
-                # Stream download with progress
-                start_time = time.monotonic()
-                last_update = 0.0
-                last_bytes = 0
-
-                async for downloaded, total in provider.stream_download(metadata, str(dest_path)):
-                    now = time.monotonic()
-                    if now - last_update >= PROGRESS_UPDATE_INTERVAL:
-                        elapsed = now - start_time
-                        bps = downloaded / elapsed if elapsed > 0 else 0
-                        pct = int(downloaded / total * 100) if total > 0 else 0
-                        bar = "▓" * (pct // 10) + "░" * (10 - pct // 10)
-                        await edit(
-                            f"⬇️ <b>Downloading…</b>\n"
-                            f"📄 <code>{metadata.file_name}</code>\n"
-                            f"[{bar}] <code>{pct}%</code>\n"
-                            f"📥 <code>{_format_size(downloaded)}</code> / <code>{_format_size(total)}</code>\n"
-                            f"⚡ <code>{_format_speed(bps)}</code>"
-                        )
-                        last_update = now
-
-                # Verify file exists and has content
-                if not dest_path.exists() or dest_path.stat().st_size == 0:
-                    raise ProviderError("Downloaded file is empty or missing.")
+                if dest_path is None:
+                    return  # Error already reported inside helpers
 
                 actual_size = dest_path.stat().st_size
                 await update_download(dl_record.id, status=DownloadStatus.uploading, file_size=actual_size)
                 await edit(
                     f"📤 <b>Uploading to Telegram…</b>\n"
-                    f"📄 <code>{metadata.file_name}</code>\n"
                     f"📦 <code>{_format_size(actual_size)}</code>"
                 )
 
-                # Upload
-                await _upload_file(bot, message, metadata, dest_path)
+                await _upload_file(bot, message, dest_path, platform)
 
                 await update_download(dl_record.id, status=DownloadStatus.completed, completed=True)
                 await edit(
                     f"✅ <b>Done!</b>\n"
-                    f"📄 <code>{metadata.file_name}</code>\n"
                     f"📦 <code>{_format_size(actual_size)}</code>"
                 )
 
     except ProviderError as e:
-        log.error(f"ProviderError for user {telegram_user_id}: {e}")
+        log.error(f"ProviderError for {telegram_user_id}: {e}")
         await edit(f"❌ <b>Download failed:</b>\n{e}")
         await update_download(dl_record.id, status=DownloadStatus.failed, error_message=str(e))
-
     except asyncio.TimeoutError:
         await edit("❌ <b>Download timed out.</b> Please try again.")
         await update_download(dl_record.id, status=DownloadStatus.failed, error_message="Timeout")
-
     except Exception as e:
-        log.exception(f"Unexpected error in download pipeline for user {telegram_user_id}")
-        await edit(f"❌ <b>An unexpected error occurred.</b>\nPlease try again or contact support.")
+        log.exception(f"Unexpected error for {telegram_user_id}: {e}")
+        await edit("❌ <b>An unexpected error occurred.</b>\nPlease try again or contact support.")
         await update_download(dl_record.id, status=DownloadStatus.failed, error_message=str(e))
-
     finally:
         if dest_path:
             delete_file_safe(dest_path)
 
 
+# ── TeraBox / TeraShare provider pipeline ────────────────────────────────────
+
+async def _provider_download(
+    message: Message,
+    dl_id: int,
+    url: str,
+    platform: str,
+    quality: str,
+    edit,
+) -> Path | None:
+    from providers import get_provider
+    provider = get_provider(url)
+    if not provider:
+        await edit("❌ <b>No provider available for this link.</b>")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="No provider")
+        return None
+
+    await edit("🔍 <b>Resolving file info…</b>")
+
+    try:
+        metadata: FileMetadata = await provider.get_metadata(url)
+    except ProviderError as e:
+        await edit(f"❌ <b>Could not resolve link:</b>\n{e}")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message=str(e))
+        return None
+
+    # Size checks
+    if metadata.file_size > config.MAX_DOWNLOAD_SIZE:
+        await edit(
+            f"❌ <b>File too large.</b>\n"
+            f"Size: <code>{_format_size(metadata.file_size)}</code>\n"
+            f"Limit: <code>{_format_size(config.MAX_DOWNLOAD_SIZE)}</code>"
+        )
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="File too large")
+        return None
+
+    if metadata.file_size > config.TELEGRAM_MAX_UPLOAD_BYTES:
+        await edit(
+            f"❌ <b>File exceeds Telegram's 50 MB upload limit.</b>\n"
+            f"File: <code>{metadata.file_name}</code>\n"
+            f"Size: <code>{_format_size(metadata.file_size)}</code>"
+        )
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="Exceeds Telegram limit")
+        return None
+
+    if not has_enough_space(metadata.file_size or 100 * 1024 * 1024):
+        await edit("❌ <b>Insufficient disk space.</b>")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="No disk space")
+        return None
+
+    await update_download(dl_id, file_name=metadata.file_name, file_size=metadata.file_size)
+
+    unique_name = f"{uuid.uuid4().hex}_{metadata.file_name}"
+    dest_path = config.TEMP_DOWNLOAD_DIR / unique_name
+
+    await edit(
+        f"⬇️ <b>Downloading…</b>\n"
+        f"📄 <code>{metadata.file_name}</code>\n"
+        f"📦 <code>{_format_size(metadata.file_size)}</code>\n"
+        f"[░░░░░░░░░░] 0%"
+    )
+
+    start_time = time.monotonic()
+    last_update = 0.0
+
+    async for downloaded, total in provider.stream_download(metadata, str(dest_path)):
+        now = time.monotonic()
+        if now - last_update >= PROGRESS_UPDATE_INTERVAL:
+            elapsed = now - start_time
+            bps = downloaded / elapsed if elapsed > 0 else 0
+            pct = int(downloaded / total * 100) if total > 0 else 0
+            bar = "▓" * (pct // 10) + "░" * (10 - pct // 10)
+            await edit(
+                f"⬇️ <b>Downloading…</b>\n"
+                f"📄 <code>{metadata.file_name}</code>\n"
+                f"[{bar}] <code>{pct}%</code>\n"
+                f"📥 <code>{_format_size(downloaded)}</code> / <code>{_format_size(total)}</code>\n"
+                f"⚡ <code>{_format_speed(bps)}</code>"
+            )
+            last_update = now
+
+    if not dest_path.exists() or dest_path.stat().st_size == 0:
+        raise ProviderError("Downloaded file is empty.")
+
+    return dest_path
+
+
+# ── YouTube / Instagram via yt-dlp ────────────────────────────────────────────
+
+async def _ytdlp_download(
+    message: Message,
+    dl_id: int,
+    url: str,
+    platform: str,
+    quality: str,
+    edit,
+) -> Path | None:
+    try:
+        import yt_dlp  # type: ignore
+    except ImportError:
+        await edit(
+            "❌ <b>yt-dlp not installed.</b>\n\n"
+            "Add <code>yt-dlp</code> to requirements.txt and redeploy."
+        )
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="yt-dlp not installed")
+        return None
+
+    # Quality format mapping
+    quality_formats = {
+        "low":  "worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst[ext=mp4]/worst",
+        "mid":  "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]",
+        "high": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+    }
+    fmt = quality_formats.get(quality, quality_formats["high"])
+
+    unique_id = uuid.uuid4().hex
+    out_tmpl   = str(config.TEMP_DOWNLOAD_DIR / f"{unique_id}.%(ext)s")
+
+    platform_name = "YouTube" if platform == "youtube" else "Instagram"
+    quality_label = {"low": "Low", "mid": "Medium", "high": "High (Original)"}.get(quality, quality)
+
+    await edit(
+        f"⬇️ <b>Downloading {platform_name}…</b>\n"
+        f"Quality: <b>{quality_label}</b>\n\n"
+        f"Please wait…"
+    )
+
+    ydl_opts = {
+        "format":           fmt,
+        "outtmpl":          out_tmpl,
+        "quiet":            True,
+        "no_warnings":      True,
+        "max_filesize":     config.TELEGRAM_MAX_UPLOAD_BYTES,
+        "socket_timeout":   30,
+        "retries":          3,
+        "merge_output_format": "mp4",
+    }
+
+    # Instagram needs cookies sometimes but let's try without first
+    if platform == "instagram":
+        ydl_opts["cookiesfrombrowser"] = None  # Don't try browser
+        ydl_opts["extractor_args"] = {"instagram": {"skip_download_until_known": True}}
+
+    loop = asyncio.get_event_loop()
+
+    def _do_download():
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            return info
+
+    try:
+        info = await loop.run_in_executor(None, _do_download)
+    except yt_dlp.utils.DownloadError as e:
+        err_str = str(e)
+        # Clean up yt-dlp verbose errors for user display
+        short_err = err_str.split("]")[-1].strip()[:200] if "]" in err_str else err_str[:200]
+        await edit(f"❌ <b>Download failed:</b>\n<code>{short_err}</code>")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message=short_err)
+        return None
+    except Exception as e:
+        await edit(f"❌ <b>Error:</b>\n<code>{str(e)[:200]}</code>")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message=str(e)[:200])
+        return None
+
+    # Find the downloaded file
+    dest_path = None
+    for f in config.TEMP_DOWNLOAD_DIR.iterdir():
+        if f.name.startswith(unique_id) and f.is_file():
+            dest_path = f
+            break
+
+    if not dest_path or not dest_path.exists() or dest_path.stat().st_size == 0:
+        await edit("❌ <b>Download produced no file.</b>")
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="No output file")
+        return None
+
+    # Size check for Telegram
+    if dest_path.stat().st_size > config.TELEGRAM_MAX_UPLOAD_BYTES:
+        delete_file_safe(dest_path)
+        await edit(
+            f"❌ <b>File exceeds Telegram's 50 MB limit.</b>\n"
+            f"Try <b>Low</b> or <b>Medium</b> quality."
+        )
+        await update_download(dl_id, status=DownloadStatus.failed, error_message="Exceeds Telegram limit")
+        return None
+
+    title = info.get("title", "video") if info else "video"
+    await update_download(dl_id, file_name=f"{title}.mp4", file_size=dest_path.stat().st_size)
+    return dest_path
+
+
+# ── Telegram upload ───────────────────────────────────────────────────────────
+
 async def _upload_file(
     bot: Bot,
     message: Message,
-    metadata: FileMetadata,
     dest_path: Path,
+    platform: str,
 ) -> None:
-    """Choose the correct Telegram send method based on MIME type."""
-    mime = metadata.mime_type
-    file_input = FSInputFile(str(dest_path), filename=metadata.file_name)
-    caption = f"📄 <b>{metadata.file_name}</b>\n📦 {_format_size(dest_path.stat().st_size)}"
+    size_str = _format_size(dest_path.stat().st_size)
+    file_input = FSInputFile(str(dest_path), filename=dest_path.name)
+    caption = f"📄 <b>{dest_path.name}</b>\n📦 {size_str}"
 
-    if mime.startswith("video/"):
-        await message.answer_video(file_input, caption=caption, parse_mode="HTML")
-    elif mime.startswith("audio/"):
+    ext = dest_path.suffix.lower()
+    video_exts = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+    audio_exts = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+    photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
+
+    if ext in video_exts or platform in ("youtube", "instagram"):
+        await message.answer_video(
+            file_input,
+            caption=caption,
+            parse_mode="HTML",
+            supports_streaming=True,
+        )
+    elif ext in audio_exts:
         await message.answer_audio(file_input, caption=caption, parse_mode="HTML")
-    elif mime.startswith("image/") and not mime == "image/gif":
+    elif ext in photo_exts:
         await message.answer_photo(file_input, caption=caption, parse_mode="HTML")
     else:
         await message.answer_document(file_input, caption=caption, parse_mode="HTML")

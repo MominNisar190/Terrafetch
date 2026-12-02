@@ -1,118 +1,264 @@
 """
-TerraFetch – Download handler: receives provider URLs from users.
-Handles plain text URLs, forwarded links, and Telegram link previews.
+TerraFetch – Download handler.
+Flow: Platform select → Send link → Verify link → Choose quality → Download
 """
 from __future__ import annotations
 
+import hashlib
 import re
 
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import Message, CallbackQuery
 from aiogram.enums import MessageEntityType
 
 from services.subscription_service import has_active_subscription, get_active_plans
 from services.upload_service import process_download
-from utils.validators import is_valid_provider_url, normalise_url, detect_provider
-from bot.keyboards.user_keyboards import welcome_keyboard
+from bot.keyboards.user_keyboards import (
+    quality_keyboard, back_to_platforms_keyboard,
+    back_to_start_keyboard, cancel_keyboard,
+    active_subscription_keyboard, platform_keyboard,
+    welcome_keyboard,
+)
+from utils.logger import get_logger
 
+log = get_logger(__name__)
 router = Router()
 
-# All supported provider domains in one pattern for fast detection
-_PROVIDER_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:"
-    r"terabox\.com|1024tera\.com|teraboxapp\.com|nephobox\.com|"
-    r"4funbox\.co|mirrobox\.com|momerybox\.com|tibibox\.com|dubox\.com|"
-    r"terashare\.co|terashare\.me|terasharefile\.com|"
-    r"terashare\.app|terashare\.net|terashare\.org|terashare\.io"
-    r")[^\s]*",
-    re.IGNORECASE,
-)
+# ── FSM ───────────────────────────────────────────────────────────────────────
+
+class DownloadStates(StatesGroup):
+    waiting_link = State()
+    waiting_quality = State()
 
 
-def _extract_provider_url(message: Message) -> str | None:
-    """
-    Extract a provider URL from a message.
-    Checks in order:
-    1. Message entities (clickable links Telegram already parsed)
-    2. Plain text regex scan
-    3. Full message text if it looks like a URL
-    """
-    # 1. Check entities first — most reliable
+# Platform config
+PLATFORM_INFO = {
+    "terabox": {
+        "name": "TeraBox",
+        "emoji": "📦",
+        "hint": "Example: <code>https://terabox.com/s/XXXXXXXX</code>",
+        "domains": [
+            "terabox.com", "1024tera.com", "teraboxapp.com", "nephobox.com",
+            "4funbox.co", "mirrobox.com", "momerybox.com", "tibibox.com",
+            "dubox.com", "terasharefile.com", "terabox.app", "1024terabox.com",
+            "www.terabox.app", "www.1024tera.com",
+        ],
+    },
+    "terashare": {
+        "name": "TeraShare",
+        "emoji": "🗂",
+        "hint": "Example: <code>https://terashare.co/f/XXXXXXXX</code>",
+        "domains": ["terashare.co", "terashare.me", "terashare.app", "terashare.net"],
+    },
+    "instagram": {
+        "name": "Instagram",
+        "emoji": "📸",
+        "hint": "Example: <code>https://www.instagram.com/reel/XXXXXXXX/</code>",
+        "domains": ["instagram.com", "www.instagram.com", "instagr.am"],
+    },
+    "youtube": {
+        "name": "YouTube",
+        "emoji": "▶️",
+        "hint": (
+            "Example: <code>https://youtube.com/watch?v=XXXXXXXX</code>\n"
+            "or <code>https://youtu.be/XXXXXXXX</code>"
+        ),
+        "domains": ["youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"],
+    },
+}
+
+# URL hash → actual URL cache (in-memory, cleared on restart)
+_url_cache: dict[str, str] = {}
+
+
+def _url_hash(url: str) -> str:
+    return hashlib.md5(url.encode()).hexdigest()[:12]
+
+
+def _extract_url_from_message(message: Message) -> str | None:
+    """Extract first URL from message text or entities."""
     if message.entities:
         for entity in message.entities:
-            if entity.type in (MessageEntityType.URL, MessageEntityType.TEXT_LINK):
-                # TEXT_LINK has the URL in entity.url
-                url = entity.url if entity.type == MessageEntityType.TEXT_LINK else None
-                if not url and message.text:
-                    url = message.text[entity.offset: entity.offset + entity.length]
-                if url:
-                    m = _PROVIDER_URL_RE.match(url)
-                    if m:
-                        return url
-
-    # 2. Regex scan entire message text
+            if entity.type == MessageEntityType.URL and message.text:
+                url = message.text[entity.offset: entity.offset + entity.length]
+                if url.startswith("http"):
+                    return url
+            elif entity.type == MessageEntityType.TEXT_LINK and entity.url:
+                return entity.url
     if message.text:
-        m = _PROVIDER_URL_RE.search(message.text)
+        m = re.search(r"https?://[^\s]+", message.text)
         if m:
             return m.group(0)
-
-    # 3. Caption (forwarded media with link in caption)
-    if message.caption:
-        m = _PROVIDER_URL_RE.search(message.caption)
-        if m:
-            return m.group(0)
-
     return None
 
 
-def _message_has_any_url(message: Message) -> bool:
-    """Quick check: does this message contain anything URL-like?"""
-    text = message.text or message.caption or ""
-    return bool(
-        "http" in text.lower() or
-        "www." in text.lower() or
-        (message.entities and any(
-            e.type in (MessageEntityType.URL, MessageEntityType.TEXT_LINK)
-            for e in message.entities
-        ))
-    )
+def _validate_url_for_platform(url: str, platform: str) -> bool:
+    """Check if the URL belongs to the selected platform."""
+    try:
+        from urllib.parse import urlparse
+        hostname = (urlparse(url).hostname or "").lower().lstrip("www.")
+    except Exception:
+        return False
+    domains = PLATFORM_INFO.get(platform, {}).get("domains", [])
+    for d in domains:
+        clean_d = d.lstrip("www.")
+        if hostname == clean_d or hostname.endswith("." + clean_d):
+            return True
+    return False
 
 
-@router.message(lambda m: _message_has_any_url(m))
-async def handle_download_url(message: Message) -> None:
-    user_id = message.from_user.id
+# ── Platform selection callbacks ──────────────────────────────────────────────
 
-    # Extract provider URL from message
-    raw_url = _extract_provider_url(message)
+@router.callback_query(lambda c: c.data and c.data.startswith("platform:"))
+async def cb_platform_selected(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    platform = callback.data.split(":")[1]
+    user_id = callback.from_user.id
 
-    if not raw_url:
-        # Has a URL but it's not from a supported provider — ignore silently
-        # (don't respond to every random link user sends)
-        return
-
-    url = normalise_url(raw_url)
-
-    # Check subscription
     if not await has_active_subscription(user_id):
         plans = await get_active_plans()
-        await message.answer(
-            "❌ <b>No active subscription.</b>\n\n"
-            "Purchase a plan to download files.",
+        await callback.message.edit_text(
+            "❌ <b>No active subscription.</b>\n\nPurchase a plan to download files.",
             parse_mode="HTML",
             reply_markup=welcome_keyboard(plans),
         )
         return
 
-    # Validate URL format
-    if not is_valid_provider_url(url):
+    info = PLATFORM_INFO.get(platform)
+    if not info:
+        await callback.answer("Unknown platform.", show_alert=True)
+        return
+
+    await state.set_state(DownloadStates.waiting_link)
+    await state.update_data(platform=platform)
+
+    await callback.message.edit_text(
+        f"{info['emoji']} <b>{info['name']} Downloader</b>\n\n"
+        f"Send your <b>{info['name']}</b> link below.\n\n"
+        f"{info['hint']}",
+        parse_mode="HTML",
+        reply_markup=back_to_platforms_keyboard(),
+    )
+
+
+@router.callback_query(lambda c: c.data == "back_to_platforms")
+async def cb_back_to_platforms(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.clear()
+    await callback.message.edit_text(
+        "🌐 <b>Select a platform to download from:</b>",
+        parse_mode="HTML",
+        reply_markup=platform_keyboard(),
+    )
+
+
+# ── Link received ─────────────────────────────────────────────────────────────
+
+@router.message(DownloadStates.waiting_link)
+async def receive_link(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    platform = data.get("platform", "")
+    info = PLATFORM_INFO.get(platform, {})
+
+    url = _extract_url_from_message(message)
+
+    if not url:
         await message.answer(
-            "❌ <b>Invalid share link format.</b>\n\n"
-            "Send a direct public share link.\n\n"
-            "TeraBox format: <code>https://terabox.com/s/XXXXXXXX</code>\n"
-            "TeraShare format: <code>https://terasharefile.com/s/XXXXXXXX</code>",
+            f"❌ No link found in your message.\n\nPlease send a valid {info.get('name','')} link.\n{info.get('hint','')}",
             parse_mode="HTML",
+            reply_markup=cancel_keyboard(),
         )
         return
 
+    # Validate link belongs to selected platform
+    if not _validate_url_for_platform(url, platform):
+        await message.answer(
+            f"❌ <b>Wrong link!</b>\n\n"
+            f"You selected <b>{info.get('name','')}</b> but sent a different platform link.\n\n"
+            f"Please send a valid {info.get('name','')} link.\n{info.get('hint','')}",
+            parse_mode="HTML",
+            reply_markup=back_to_platforms_keyboard(),
+        )
+        return
+
+    # Store URL in cache
+    h = _url_hash(url)
+    _url_cache[h] = url
+
+    await state.set_state(DownloadStates.waiting_quality)
+    await state.update_data(url=url, url_hash=h)
+
+    # Show quality selection
+    await message.answer(
+        f"✅ <b>Link verified!</b>\n\n"
+        f"Platform: <b>{info.get('emoji','')} {info.get('name','')}</b>\n"
+        f"Link: <code>{url[:60]}{'...' if len(url)>60 else ''}</code>\n\n"
+        f"<b>Select download quality:</b>",
+        parse_mode="HTML",
+        reply_markup=quality_keyboard(platform, url),
+    )
+
+
+# ── Quality selection ─────────────────────────────────────────────────────────
+
+@router.callback_query(lambda c: c.data and c.data.startswith("quality:"))
+async def cb_quality_selected(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    parts = callback.data.split(":")
+    # quality:platform:level:url_hash
+    if len(parts) != 4:
+        await callback.answer("Invalid selection.", show_alert=True)
+        return
+
+    _, platform, quality_level, url_hash = parts
+    user_id = callback.from_user.id
+
+    # Check subscription again
+    if not await has_active_subscription(user_id):
+        await state.clear()
+        plans = await get_active_plans()
+        await callback.message.edit_text(
+            "❌ <b>Subscription expired.</b>",
+            parse_mode="HTML",
+            reply_markup=welcome_keyboard(plans),
+        )
+        return
+
+    # Retrieve URL from cache or state
+    url = _url_cache.get(url_hash)
+    if not url:
+        fsm_data = await state.get_data()
+        url = fsm_data.get("url")
+
+    if not url:
+        await callback.message.edit_text(
+            "❌ Link expired. Please send the link again.",
+            reply_markup=back_to_platforms_keyboard(),
+        )
+        await state.clear()
+        return
+
+    quality_labels = {"low": "🔵 Low", "mid": "🟡 Medium", "high": "🟢 High (Original)"}
+    quality_label = quality_labels.get(quality_level, quality_level)
+
+    await state.clear()
+    await callback.message.edit_text(
+        f"⏳ <b>Processing…</b>\n\n"
+        f"Platform: <b>{PLATFORM_INFO.get(platform, {}).get('emoji', '')} "
+        f"{PLATFORM_INFO.get(platform, {}).get('name', platform)}</b>\n"
+        f"Quality: <b>{quality_label}</b>\n\n"
+        f"Please wait…",
+        parse_mode="HTML",
+    )
+
     # Launch download pipeline
-    await process_download(message.bot, message, url, user_id)
+    await process_download(
+        bot=callback.bot,
+        message=callback.message,
+        url=url,
+        telegram_user_id=user_id,
+        platform=platform,
+        quality=quality_level,
+    )
